@@ -47,6 +47,7 @@ import time
 import os
 import tempfile
 from pathlib import Path
+from typing import Any, Dict, List
 
 from benchmark import load_benchmark_dataframe
 from recommendation.universal_pipeline import (
@@ -1091,7 +1092,7 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
                     workload_rows = generate_auto_workload(schema, sample_fn=_sqlite_sample, quote_char="`")
                     s_conn.close()
                 else:
-                    m_conn, _ = get_db_connection(mysql_custom_cfg)
+                    m_conn, _ = get_db_connection(mysql_custom_cfg, allow_fallback=False)
                     m_cur = m_conn.cursor() if m_conn else None
 
                     def _mysql_sample(tbl_name: str, col_name: str):
