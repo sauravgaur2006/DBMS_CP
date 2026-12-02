@@ -36,7 +36,7 @@ from sqlglot import exp
 from analyzer.analyze import compute_workload_summary, parse_query
 from benchmark import generate_index_name, run_benchmark_live, run_benchmark_simulated
 from recommendation.candidate_generator import generate_and_score_candidates
-from recommendation.ml_recommender import generate_ml_recommendations
+from recommendation.ml_recommender import extract_features, generate_ml_recommendations
 
 
 # ---------------------------------------------------------------------------
@@ -123,13 +123,87 @@ def parse_workload_sql_text(sql_text: str, default_freq: int = 50) -> List[Dict[
 # SQLite Schema Inspection, Transpilation & Synthetic Data Fallback
 # ---------------------------------------------------------------------------
 
-def _sanitize_mysql_ddl_for_sqlite(stmt_sql: str) -> str:
-    """Clean MySQL-specific table/column attributes that SQLite rejects."""
+def _sanitize_mysql_ddl_for_sqlite(stmt_sql: str) -> Tuple[str, List[str]]:
+    """
+    Clean MySQL-specific DDL/table attributes that SQLite rejects, and extract
+    inline KEY/INDEX definitions into separate CREATE INDEX statements.
+    """
+    extra_indexes: List[str] = []
     cleaned = re.sub(r"\s+ON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\(\))?", "", stmt_sql, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+UNSIGNED\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+ZEROFILL\b", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+AUTO_INCREMENT\s*=\s*\d+", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+COMMENT\s+'[^']*'", "", cleaned, flags=re.IGNORECASE)
-    return cleaned
+    cleaned = re.sub(r"\s+CHARACTER\s+SET\s+[a-zA-Z0-9_]+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+COLLATE\s+[a-zA-Z0-9_]+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bENUM\s*\([^)]+\)", "TEXT", cleaned, flags=re.IGNORECASE)
+
+    # Extract table name if CREATE TABLE
+    tbl_match = re.match(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?([a-zA-Z0-9_]+)[`\"\]]?", cleaned, re.IGNORECASE)
+    table_name = tbl_match.group(1) if tbl_match else None
+
+    if table_name:
+        # Remove inline MySQL KEY / INDEX / FULLTEXT KEY lines inside CREATE TABLE
+        # and convert them to standalone CREATE INDEX statements
+        def _extract_inline_key(m):
+            is_unique = bool(m.group(1))
+            idx_name = m.group(2) or f"idx_{table_name}_{re.sub(r'[^a-zA-Z0-9_]', '_', m.group(3))}"
+            cols = m.group(3)
+            uniq_kw = "UNIQUE " if is_unique else ""
+            extra_indexes.append(f'CREATE {uniq_kw}INDEX IF NOT EXISTS "{idx_name}" ON "{table_name}" ({cols});')
+            return ""
+
+        cleaned = re.sub(
+            r",\s*(?:(UNIQUE)\s+|FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\s+(?:[`\"\[]?([a-zA-Z0-9_]+)[`\"\]]?\s*)?\(([^)]+)\)",
+            _extract_inline_key,
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+
+    # SQLite only allows AUTOINCREMENT on inline INTEGER PRIMARY KEY, not with table-level PRIMARY KEY (...)
+    if re.search(r"\bPRIMARY\s+KEY\s*\(", cleaned, re.IGNORECASE):
+        cleaned = re.sub(r"\bAUTOINCREMENT\b", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bAUTO_INCREMENT\b", "", cleaned, flags=re.IGNORECASE)
+
+    return cleaned, extra_indexes
+
+
+def _split_sql_statements(sql_text: str) -> List[str]:
+    """Split SQL text on semicolons outside single/double quotes."""
+    stmts: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and sql_text[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            if i > 0 and sql_text[i - 1] == "\\":
+                buf.append(ch)
+                i += 1
+                continue
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif ch == ";" and not in_single and not in_double:
+            s = "".join(buf).strip()
+            if s:
+                stmts.append(s)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
 
 
 def load_sql_file_into_sqlite(
@@ -150,37 +224,34 @@ def load_sql_file_into_sqlite(
     # Strip MySQL dump conditional comments like /*!40101 ... */;
     clean_text = re.sub(r"/\*![0-9]*.*?\*/;?", "", sql_text, flags=re.DOTALL)
 
-    try:
-        statements = sqlglot.parse(clean_text, read=dialect)
-    except Exception:
-        try:
-            statements = sqlglot.parse(clean_text, read="sqlite")
-        except Exception as e:
-            warnings.append(f"SQL parser fallback triggered: {e}")
-            statements = []
+    # Parse statement-by-statement so one unsupported MySQL dump command never aborts the file
+    raw_chunks = _split_sql_statements(clean_text)
+    statements: List[Tuple[Optional[exp.Expression], str]] = []
+    for chunk in raw_chunks:
+        # Strip leading comment-only lines
+        stripped_lines = [ln for ln in chunk.splitlines() if not ln.strip().startswith("--")]
+        body = "\n".join(stripped_lines).strip()
+        if not body:
+            continue
+        parsed_stmt = None
+        for d in (dialect, "sqlite"):
+            try:
+                parsed_stmt = sqlglot.parse_one(body, read=d)
+                break
+            except Exception:
+                continue
+        statements.append((parsed_stmt, body))
 
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
     cur.execute("PRAGMA foreign_keys = OFF;")
 
     qid = 1
-    for stmt in statements:
-        if stmt is None:
-            continue
+    deferred_indexes: List[str] = []
+    for stmt, raw_body in statements:
+        raw_upper = raw_body.lstrip("/* \t\r\n").upper()
 
-        # Capture SELECT queries as workload
-        if isinstance(stmt, exp.Select) or (
-            isinstance(stmt, exp.Union) and not isinstance(stmt, (exp.Create, exp.Insert))
-        ):
-            sql_q = stmt.sql(dialect="sqlite").strip()
-            if not sql_q.endswith(";"):
-                sql_q += ";"
-            extracted_queries.append({"query_id": qid, "query": sql_q, "frequency": 60})
-            qid += 1
-            continue
-
-        # Skip database-level commands not supported in SQLite
-        raw_upper = stmt.sql(dialect=dialect).strip().upper()
+        # Skip database/session-level commands not applicable to SQLite
         if any(
             raw_upper.startswith(prefix)
             for prefix in (
@@ -194,17 +265,53 @@ def load_sql_file_into_sqlite(
                 "BEGIN",
                 "COMMIT",
                 "DELIMITER",
+                "SHOW ",
             )
         ):
             continue
 
-        if isinstance(stmt, (exp.Create, exp.Drop, exp.Insert, exp.Update, exp.Delete)):
+        # Capture SELECT queries as workload (preserve backtick/MySQL style for sqlglot analyzer)
+        if (stmt is not None and (
+            isinstance(stmt, exp.Select)
+            or (isinstance(stmt, exp.Union) and not isinstance(stmt, (exp.Create, exp.Insert)))
+        )) or (stmt is None and raw_upper.startswith("SELECT ")):
+            sql_q = raw_body.strip()
+            if not sql_q.endswith(";"):
+                sql_q += ";"
+            extracted_queries.append({"query_id": qid, "query": sql_q, "frequency": 60})
+            qid += 1
+            continue
+
+        if stmt is not None and isinstance(stmt, (exp.Create, exp.Drop, exp.Insert, exp.Update, exp.Delete)):
+            # Skip DROP DATABASE even if parsed as exp.Drop
+            if isinstance(stmt, exp.Drop) and str(stmt.args.get("kind", "")).upper() in ("DATABASE", "SCHEMA"):
+                continue
             try:
                 sqlite_sql = stmt.sql(dialect="sqlite")
-                sqlite_sql = _sanitize_mysql_ddl_for_sqlite(sqlite_sql)
+                sqlite_sql, extra_idxs = _sanitize_mysql_ddl_for_sqlite(sqlite_sql)
                 cur.execute(sqlite_sql)
+                deferred_indexes.extend(extra_idxs)
             except Exception as e:
-                warnings.append(f"Skipped statement ({str(e)[:80]}): {stmt.sql(dialect=dialect)[:80]}...")
+                # Fallback: try raw_body sanitized directly
+                try:
+                    fallback_sql, extra_idxs = _sanitize_mysql_ddl_for_sqlite(raw_body)
+                    cur.execute(fallback_sql)
+                    deferred_indexes.extend(extra_idxs)
+                except Exception:
+                    warnings.append(f"Skipped statement ({str(e)[:80]}): {raw_body[:80]}...")
+        elif raw_upper.startswith(("CREATE TABLE", "CREATE INDEX", "CREATE UNIQUE INDEX", "DROP TABLE", "INSERT ")):
+            try:
+                fallback_sql, extra_idxs = _sanitize_mysql_ddl_for_sqlite(raw_body)
+                cur.execute(fallback_sql)
+                deferred_indexes.extend(extra_idxs)
+            except Exception as e:
+                warnings.append(f"Skipped statement ({str(e)[:80]}): {raw_body[:80]}...")
+
+    for idx_sql in deferred_indexes:
+        try:
+            cur.execute(idx_sql)
+        except Exception:
+            pass
 
     conn.commit()
     conn.close()
@@ -580,18 +687,35 @@ def analyze_and_recommend(
     across any database schema.
     """
     analyzed_queries: List[Dict[str, Any]] = []
+    query_by_id: Dict[int, Dict[str, Any]] = {}
     for row in workload_rows:
-        parsed = parse_query(
-            row["query"],
-            query_id=int(row.get("query_id", 1)),
-            frequency=int(row.get("frequency", 50)),
-        )
+        q_text = row["query"]
+        qid = int(row.get("query_id", 1))
+        freq = int(row.get("frequency", 50))
+        parsed = parse_query(q_text, query_id=qid, frequency=freq)
+        if parsed["table"] == "UNKNOWN":
+            try:
+                mysql_q = sqlglot.transpile(q_text, read="sqlite", write="mysql")[0]
+                parsed = parse_query(mysql_q, query_id=qid, frequency=freq)
+            except Exception:
+                pass
         parsed["table"] = _resolve_canonical_table(parsed["table"], schema)
         analyzed_queries.append(parsed)
+        query_by_id[qid] = parsed
 
     workload_summary = compute_workload_summary(analyzed_queries)
     rule_recs = generate_and_score_candidates(analyzed_queries)
     ml_recs = generate_ml_recommendations(analyzed_queries, model_path)
+
+    # Load model once so we can compute exact ML probability even when < 60%
+    rf_model = None
+    try:
+        import joblib
+        import pandas as pd
+        if os.path.exists(model_path):
+            rf_model = joblib.load(model_path)
+    except Exception:
+        rf_model = None
 
     # Index ML confidence lookup by (query_id, column)
     ml_lookup = {
@@ -639,6 +763,12 @@ def analyze_and_recommend(
         q_id = rec["query_id"]
         r_score = rule_lookup.get((q_id, col_key), rec.get("score", 0.0))
         m_conf = ml_lookup.get((q_id, col_key), rec.get("confidence_score", 0.0))
+        if m_conf == 0.0 and rf_model is not None and q_id in query_by_id and rec["columns"]:
+            try:
+                feats = extract_features(query_by_id[q_id], rec["columns"][0])
+                m_conf = round(float(rf_model.predict_proba(pd.DataFrame([feats]))[0][1]) * 100.0, 2)
+            except Exception:
+                pass
 
         if key not in combined_map:
             combined_map[key] = {

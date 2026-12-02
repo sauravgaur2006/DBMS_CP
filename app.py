@@ -182,7 +182,7 @@ def get_db_config():
         "benchmark_runs": 3,
     }
 
-def get_db_connection(cfg):
+def get_db_connection(cfg, allow_fallback: bool = True):
     import mysql.connector
     raw_host = cfg.get("host", "localhost")
     resolved_host = resolve_host(raw_host)
@@ -201,7 +201,7 @@ def get_db_connection(cfg):
         return conn, None
     except Exception as e_primary:
         # Fallback to local config if remote host is unreachable or fails
-        if raw_host not in ("localhost", "127.0.0.1"):
+        if allow_fallback and raw_host not in ("localhost", "127.0.0.1"):
             cfg_file = base_dir / "db_config.json"
             if cfg_file.exists():
                 try:
@@ -1044,7 +1044,7 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
 
                 db_label = mysql_custom_cfg["database"]
                 engine_label = f"MySQL ({mysql_custom_cfg['host']}:{mysql_custom_cfg['port']})"
-                conn, conn_err = get_db_connection(mysql_custom_cfg)
+                conn, conn_err = get_db_connection(mysql_custom_cfg, allow_fallback=False)
                 if conn_err or conn is None:
                     st.error(f"Could not connect to MySQL database `{db_label}`: {conn_err}")
                     st.stop()
@@ -1088,7 +1088,7 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
                         row = s_cur.fetchone()
                         return row[0] if row else None
 
-                    workload_rows = generate_auto_workload(schema, sample_fn=_sqlite_sample, quote_char='"')
+                    workload_rows = generate_auto_workload(schema, sample_fn=_sqlite_sample, quote_char="`")
                     s_conn.close()
                 else:
                     m_conn, _ = get_db_connection(mysql_custom_cfg)

@@ -112,6 +112,42 @@ class TestUniversalPipeline(unittest.TestCase):
             if os.path.exists(db_path):
                 os.remove(db_path)
 
+    def test_03_mysqldump_and_auto_workload(self):
+        mysqldump_sql = """
+        /*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+        DROP TABLE IF EXISTS `emp`;
+        CREATE TABLE `emp` (
+          `emp_id` int NOT NULL AUTO_INCREMENT,
+          `name` varchar(100) NOT NULL,
+          `dept` varchar(50) NOT NULL,
+          `salary` decimal(10,2) DEFAULT NULL,
+          PRIMARY KEY (`emp_id`),
+          KEY `idx_dept_existing` (`dept`)
+        ) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+        LOCK TABLES `emp` WRITE;
+        INSERT INTO `emp` VALUES (1,'Alice','Eng',90000.00),(2,'Bob','Sales',70000.00);
+        UNLOCK TABLES;
+        """
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+            db_path = tf.name
+
+        try:
+            q, warnings, synth = load_sql_file_into_sqlite(mysqldump_sql, db_path, dialect="mysql", auto_populate_rows=100)
+            self.assertEqual(q, [])
+            self.assertEqual(synth, 0)  # already had 2 rows
+            schema = inspect_sqlite_schema(db_path)
+            self.assertIn("emp", schema)
+            self.assertIn(("dept",), schema["emp"]["existing_indexes"])
+
+            auto_wl = generate_auto_workload(schema, quote_char="`")
+            ao = analyze_and_recommend(auto_wl, schema, model_path="models/rf_model.pkl")
+            self.assertGreater(len(ao["benchmark_candidates"]), 0)
+            dept_cand = next(c for c in ao["benchmark_candidates"] if c["columns"] == ["dept"])
+            self.assertTrue(dept_cand["already_indexed"])
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
 
 if __name__ == "__main__":
     unittest.main()
