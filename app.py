@@ -378,7 +378,6 @@ base_dir = Path(__file__).resolve().parent
 default_results_path = base_dir / "data" / "benchmark_results.json"
 
 st.sidebar.title("Control Panel")
-st.sidebar.markdown("**Role**: Person 4 (Benchmark & Dashboard)")
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("Data Source")
@@ -538,15 +537,6 @@ if st.sidebar.button("Run Live Benchmark", use_container_width=True):
 
     except Exception as e_total:
         prog_status.error(f"Error during benchmark: {e_total}")
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("Team Pipeline Architecture")
-st.sidebar.markdown("""
-- **Person 1**: Database & Workload
-- **Person 2**: SQL Query Analyzer
-- **Person 3**: Recommendation & ML
-- **Person 4 (Active)**: Benchmarking & UI
-""")
 
 
 # ==============================================================================
