@@ -45,9 +45,22 @@ import time
 # 'pathlib.Path' & 'os':
 # Why: For clean, cross-platform path navigation to project directories.
 import os
+import tempfile
 from pathlib import Path
 
 from benchmark import load_benchmark_dataframe
+from recommendation.universal_pipeline import (
+    analyze_and_recommend,
+    benchmark_mysql_universal,
+    benchmark_sqlite,
+    build_complete_reports,
+    generate_auto_workload,
+    inspect_mysql_schema,
+    inspect_sqlite_schema,
+    load_sql_file_into_sqlite,
+    parse_workload_csv_bytes,
+    parse_workload_sql_text,
+)
 
 # ==============================================================================
 # DATABASE UTILITIES FOR LIVE DB EXPLORER
@@ -369,23 +382,35 @@ st.sidebar.markdown("**Role**: Person 4 (Benchmark & Dashboard)")
 st.sidebar.markdown("---")
 st.sidebar.subheader("Data Source")
 
+data_source_options = ["Default Results File (`data/benchmark_results.json`)", "Upload Custom JSON"]
+if st.session_state.get("universal_report"):
+    data_source_options.append("Latest Any-DB Session Results")
+
 data_source_mode = st.sidebar.radio(
     "Select Input Method:",
-    ["Default Results File (`data/benchmark_results.json`)", "Upload Custom JSON"],
+    data_source_options,
     index=0
 )
 
 df_raw = None
 if data_source_mode == "Upload Custom JSON":
-    uploaded_file = st.sidebar.file_uploader("Upload benchmark_results.json", type=["json"])
+    uploaded_file = st.sidebar.file_uploader("Upload benchmark_results.json or complete report JSON", type=["json"])
     if uploaded_file is not None:
         try:
             uploaded_data = json.load(uploaded_file)
+            if isinstance(uploaded_data, dict) and "benchmark_results" in uploaded_data:
+                uploaded_data = uploaded_data["benchmark_results"]
             df_raw = pd.DataFrame(uploaded_data)
             if "columns" in df_raw.columns:
                 df_raw["columns_display"] = df_raw["columns"].apply(lambda c: ", ".join(c) if isinstance(c, list) else str(c))
         except Exception as e:
             st.sidebar.error(f"Error reading JSON: {e}")
+elif data_source_mode == "Latest Any-DB Session Results":
+    session_bench = st.session_state["universal_report"]["complete_bundle"].get("benchmark_results", [])
+    if session_bench:
+        df_raw = pd.DataFrame(session_bench)
+        if "columns" in df_raw.columns:
+            df_raw["columns_display"] = df_raw["columns"].apply(lambda c: ", ".join(c) if isinstance(c, list) else str(c))
 else:
     if default_results_path.exists():
         df_raw = load_benchmark_data(str(default_results_path))
@@ -554,7 +579,7 @@ if st.session_state.get("live_benchmark_ran"):
 
 nav_mode = st.radio(
     "Navigation Tab:",
-    ["Benchmark Performance Analytics", "Live MySQL Database Explorer"],
+    ["Benchmark Performance Analytics", "Any SQL Database Recommender", "Live MySQL Database Explorer"],
     horizontal=True,
     label_visibility="collapsed"
 )
@@ -812,6 +837,473 @@ if nav_mode == "Benchmark Performance Analytics":
         To ensure **scientific isolation**. If we kept the index on the table, subsequent benchmarks on other queries 
         might accidentally reuse that index, which would contaminate our evaluation results.
         """)
+
+elif nav_mode == "Any SQL Database Recommender":
+    st.markdown("### Universal SQL Database Index Recommender & Benchmark Analyzer")
+    st.markdown(
+        "Upload **any SQL file (`.sql`)**, **SQLite database (`.db` / `.sqlite`)**, or connect to **any live MySQL database** "
+        "to inspect its schema, analyze SQL workloads using `sqlglot` + our Random Forest ML model, run real Before/After benchmarks, "
+        "and download a **complete analysis & recommendation report**."
+    )
+
+    SAMPLE_ECOMMERCE_SQL = """-- Sample E-Commerce Schema & Queries
+CREATE TABLE Customers (
+    customer_id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    city VARCHAR(50) NOT NULL,
+    segment VARCHAR(30) NOT NULL
+);
+CREATE TABLE Products (
+    product_id INT AUTO_INCREMENT PRIMARY KEY,
+    product_name VARCHAR(100) NOT NULL,
+    category VARCHAR(50) NOT NULL,
+    price DECIMAL(10,2) NOT NULL
+);
+CREATE TABLE Orders (
+    order_id INT AUTO_INCREMENT PRIMARY KEY,
+    customer_id INT NOT NULL,
+    product_id INT NOT NULL,
+    status VARCHAR(30) NOT NULL,
+    amount DECIMAL(10,2) NOT NULL,
+    FOREIGN KEY (customer_id) REFERENCES Customers(customer_id),
+    FOREIGN KEY (product_id) REFERENCES Products(product_id)
+);
+SELECT * FROM Customers WHERE city = 'Mumbai';
+SELECT * FROM Orders WHERE customer_id = 42;
+SELECT * FROM Orders WHERE status = 'Alpha_1';
+SELECT c.name, o.amount FROM Customers c JOIN Orders o ON c.customer_id = o.customer_id WHERE c.city = 'Pune';
+SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
+"""
+
+    col_src1, col_src2 = st.columns([1.15, 1.0])
+
+    with col_src1:
+        st.markdown("#### 1. Select Database Input")
+        db_input_type = st.radio(
+            "Database Source:",
+            [
+                "Upload SQL Dump / Schema (.sql)",
+                "Upload SQLite Database (.db / .sqlite)",
+                "Connect to Any Live MySQL Database",
+            ],
+            index=0,
+        )
+
+        uploaded_sql_file = None
+        uploaded_sqlite_file = None
+        use_sample_sql = False
+        auto_populate_empty = True
+        mysql_custom_cfg = None
+
+        if db_input_type == "Upload SQL Dump / Schema (.sql)":
+            uploaded_sql_file = st.file_uploader(
+                "Upload `.sql` file (CREATE TABLE, INSERT, and/or SELECT queries)",
+                type=["sql", "txt"],
+                key="univ_sql_upload",
+            )
+            use_sample_sql = st.checkbox(
+                "Use built-in sample E-Commerce SQL database (if no file uploaded)",
+                value=uploaded_sql_file is None,
+            )
+            auto_populate_empty = st.checkbox(
+                "Auto-populate 2,000 synthetic rows/table if uploaded SQL has schema only (0 rows)",
+                value=True,
+            )
+        elif db_input_type == "Upload SQLite Database (.db / .sqlite)":
+            uploaded_sqlite_file = st.file_uploader(
+                "Upload SQLite database file",
+                type=["db", "sqlite", "sqlite3"],
+                key="univ_sqlite_upload",
+            )
+        else:
+            mysql_auth_mode = st.radio(
+                "MySQL Connection Format:",
+                ["Connection Fields", "Service URI (mysql://...)"],
+                horizontal=True,
+            )
+            if mysql_auth_mode == "Service URI (mysql://...)":
+                uri_input = st.text_input(
+                    "MySQL Service URI",
+                    placeholder="mysql://user:password@host:3306/database_name",
+                    type="password",
+                )
+                if uri_input:
+                    mysql_custom_cfg = parse_service_uri(uri_input)
+            else:
+                mc1, mc2 = st.columns(2)
+                with mc1:
+                    m_host = st.text_input("Host", value="localhost")
+                    m_user = st.text_input("User", value="root")
+                    m_db = st.text_input("Database Name", value="")
+                with mc2:
+                    m_port = st.number_input("Port", min_value=1, max_value=65535, value=3306)
+                    m_pass = st.text_input("Password", value="", type="password")
+                if m_db.strip():
+                    mysql_custom_cfg = {
+                        "host": m_host.strip(),
+                        "port": int(m_port),
+                        "user": m_user.strip(),
+                        "password": m_pass,
+                        "database": m_db.strip(),
+                    }
+
+    with col_src2:
+        st.markdown("#### 2. Query Workload (Optional)")
+        st.caption(
+            "Provide queries via `.csv` (`query_id,query,frequency`), `.sql`, or paste below. "
+            "If left empty, queries are **auto-generated** from your database schema & foreign keys."
+        )
+        uploaded_workload_file = st.file_uploader(
+            "Upload workload (.csv or .sql)",
+            type=["csv", "sql"],
+            key="univ_workload_upload",
+        )
+        pasted_queries = st.text_area(
+            "Or paste SQL SELECT queries (semicolon-separated):",
+            height=130,
+            placeholder="SELECT * FROM Orders WHERE customer_id = 10;\nSELECT * FROM Customers WHERE city = 'Pune';",
+        )
+
+        bc1, bc2, bc3 = st.columns(3)
+        with bc1:
+            univ_warmup = st.number_input("Warmup runs", min_value=0, max_value=5, value=1)
+        with bc2:
+            univ_runs = st.number_input("Timed runs", min_value=1, max_value=10, value=3)
+        with bc3:
+            univ_max_cand = st.number_input("Max indexes", min_value=1, max_value=100, value=20)
+
+    if st.button("Analyze Database, Recommend Indexes & Run Benchmarks", type="primary", use_container_width=True):
+        prog_bar = st.progress(0.0)
+        status_box = st.empty()
+        temp_db_path = None
+
+        try:
+            import sqlite3 as _sqlite3
+
+            warnings_list: List[str] = []
+            extracted_sql_queries: List[Dict[str, Any]] = []
+            db_label = "custom_db"
+            engine_label = "SQLite"
+            schema: Dict[str, Dict[str, Any]] = {}
+            benchmark_results: List[Dict[str, Any]] = []
+
+            # ------------------------------------------------------------------
+            # Step 1: Load / Connect to Target Database
+            # ------------------------------------------------------------------
+            status_box.info("Step 1/4: Loading database & inspecting schema...")
+            prog_bar.progress(0.15)
+
+            if db_input_type == "Upload SQL Dump / Schema (.sql)":
+                if uploaded_sql_file is not None:
+                    sql_content = uploaded_sql_file.getvalue().decode("utf-8", errors="replace")
+                    db_label = Path(uploaded_sql_file.name).stem
+                elif use_sample_sql:
+                    sql_content = SAMPLE_ECOMMERCE_SQL
+                    db_label = "sample_ecommerce"
+                else:
+                    st.error("Please upload a `.sql` file or enable the sample E-Commerce SQL option.")
+                    st.stop()
+
+                with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+                    temp_db_path = tf.name
+
+                extracted_sql_queries, parse_warnings, synth_rows = load_sql_file_into_sqlite(
+                    sql_content,
+                    temp_db_path,
+                    dialect="mysql",
+                    auto_populate_rows=2000 if auto_populate_empty else 0,
+                )
+                warnings_list.extend(parse_warnings)
+                if synth_rows > 0:
+                    warnings_list.append(
+                        f"Uploaded SQL contained schema without rows; auto-populated {synth_rows:,} synthetic rows for benchmarking."
+                    )
+                schema = inspect_sqlite_schema(temp_db_path)
+                engine_label = "SQLite (Transpiled from SQL)"
+
+            elif db_input_type == "Upload SQLite Database (.db / .sqlite)":
+                if uploaded_sqlite_file is None:
+                    st.error("Please upload a SQLite `.db` or `.sqlite` file.")
+                    st.stop()
+
+                db_label = Path(uploaded_sqlite_file.name).stem
+                with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+                    tf.write(uploaded_sqlite_file.getvalue())
+                    temp_db_path = tf.name
+
+                schema = inspect_sqlite_schema(temp_db_path)
+                if not schema:
+                    st.error("No user tables found inside the uploaded SQLite database.")
+                    st.stop()
+                engine_label = "SQLite"
+
+            else:
+                if not mysql_custom_cfg or not mysql_custom_cfg.get("database"):
+                    st.error("Please provide valid MySQL connection details including the database name.")
+                    st.stop()
+
+                db_label = mysql_custom_cfg["database"]
+                engine_label = f"MySQL ({mysql_custom_cfg['host']}:{mysql_custom_cfg['port']})"
+                conn, conn_err = get_db_connection(mysql_custom_cfg)
+                if conn_err or conn is None:
+                    st.error(f"Could not connect to MySQL database `{db_label}`: {conn_err}")
+                    st.stop()
+                try:
+                    schema = inspect_mysql_schema(conn, db_label)
+                finally:
+                    conn.close()
+                if not schema:
+                    st.error(f"No tables found in MySQL database `{db_label}`.")
+                    st.stop()
+
+            # ------------------------------------------------------------------
+            # Step 2: Resolve Query Workload
+            # ------------------------------------------------------------------
+            status_box.info("Step 2/4: Resolving SQL query workload...")
+            prog_bar.progress(0.35)
+
+            workload_rows: List[Dict[str, Any]] = []
+            if uploaded_workload_file is not None:
+                fname = uploaded_workload_file.name.lower()
+                raw_bytes = uploaded_workload_file.getvalue()
+                if fname.endswith(".csv"):
+                    workload_rows = parse_workload_csv_bytes(raw_bytes)
+                else:
+                    workload_rows = parse_workload_sql_text(raw_bytes.decode("utf-8", errors="replace"))
+            elif pasted_queries.strip():
+                workload_rows = parse_workload_sql_text(pasted_queries)
+            elif extracted_sql_queries:
+                workload_rows = extracted_sql_queries
+
+            if not workload_rows:
+                # Auto-generate representative workload from inspected schema + real sample values
+                if temp_db_path is not None:
+                    s_conn = _sqlite3.connect(temp_db_path)
+                    s_cur = s_conn.cursor()
+
+                    def _sqlite_sample(tbl_name: str, col_name: str):
+                        s_cur.execute(
+                            f'SELECT "{col_name}" FROM "{tbl_name}" WHERE "{col_name}" IS NOT NULL LIMIT 1;'
+                        )
+                        row = s_cur.fetchone()
+                        return row[0] if row else None
+
+                    workload_rows = generate_auto_workload(schema, sample_fn=_sqlite_sample, quote_char='"')
+                    s_conn.close()
+                else:
+                    m_conn, _ = get_db_connection(mysql_custom_cfg)
+                    m_cur = m_conn.cursor() if m_conn else None
+
+                    def _mysql_sample(tbl_name: str, col_name: str):
+                        if not m_cur:
+                            return None
+                        m_cur.execute(
+                            f"SELECT `{col_name}` FROM `{tbl_name}` WHERE `{col_name}` IS NOT NULL LIMIT 1;"
+                        )
+                        row = m_cur.fetchone()
+                        return row[0] if row else None
+
+                    workload_rows = generate_auto_workload(schema, sample_fn=_mysql_sample, quote_char="`")
+                    if m_conn:
+                        m_conn.close()
+
+                warnings_list.append(
+                    f"No custom workload provided; auto-generated {len(workload_rows)} representative SQL queries from schema."
+                )
+
+            # ------------------------------------------------------------------
+            # Step 3: AST Analysis + Rule-Based & ML Index Recommendations
+            # ------------------------------------------------------------------
+            status_box.info(f"Step 3/4: Analyzing {len(workload_rows)} queries & scoring candidate indexes...")
+            prog_bar.progress(0.55)
+
+            model_path = str(base_dir / "models" / "rf_model.pkl")
+            analysis_out = analyze_and_recommend(workload_rows, schema, model_path=model_path)
+            target_candidates = analysis_out["benchmark_candidates"][: int(univ_max_cand)]
+
+            # ------------------------------------------------------------------
+            # Step 4: Empirical Before/After Benchmarking
+            # ------------------------------------------------------------------
+            status_box.info(f"Step 4/4: Benchmarking {len(target_candidates)} index candidates...")
+            prog_bar.progress(0.70)
+
+            def _univ_progress(idx, total, info_dict):
+                frac = 0.70 + 0.28 * (idx / max(1, total))
+                prog_bar.progress(min(0.98, frac))
+                if info_dict.get("status") == "running":
+                    status_box.markdown(
+                        f"Benchmarking **[{idx}/{total}]** `{info_dict['table']}` (`{', '.join(info_dict['columns'])}`)..."
+                    )
+
+            if temp_db_path is not None:
+                benchmark_results = benchmark_sqlite(
+                    temp_db_path,
+                    target_candidates,
+                    warmup_runs=int(univ_warmup),
+                    benchmark_runs=int(univ_runs),
+                    progress_callback=_univ_progress,
+                )
+            else:
+                live_cfg = {
+                    **mysql_custom_cfg,
+                    "warmup_runs": int(univ_warmup),
+                    "benchmark_runs": int(univ_runs),
+                }
+                benchmark_results = benchmark_mysql_universal(
+                    live_cfg,
+                    target_candidates,
+                    progress_callback=_univ_progress,
+                )
+
+            reports = build_complete_reports(
+                db_name=db_label,
+                engine=engine_label,
+                schema=schema,
+                analysis_out=analysis_out,
+                benchmark_results=benchmark_results,
+                warnings=warnings_list,
+            )
+            st.session_state["universal_report"] = reports
+            prog_bar.progress(1.0)
+            status_box.success(
+                f"Complete! Analyzed {len(workload_rows)} queries across {len(schema)} tables and benchmarked {len(benchmark_results)} index candidates."
+            )
+
+        except Exception as e_univ:
+            status_box.error(f"Analysis failed: {e_univ}")
+        finally:
+            if temp_db_path and os.path.exists(temp_db_path):
+                try:
+                    os.remove(temp_db_path)
+                except OSError:
+                    pass
+
+    # ----------------------------------------------------------------------
+    # Display Generated Recommendations, Benchmarks & Download Files
+    # ----------------------------------------------------------------------
+    if st.session_state.get("universal_report"):
+        rep = st.session_state["universal_report"]
+        meta = rep["overall_summary"]
+        bundle = rep["complete_bundle"]
+
+        st.markdown("---")
+        st.markdown(f"### Analysis & Benchmark Report: `{meta['database_name']}` ({meta['engine']})")
+
+        for w in bundle.get("warnings", []):
+            st.info(w)
+
+        uk1, uk2, uk3, uk4, uk5 = st.columns(5)
+        uk1.metric("Tables / Rows", f"{meta['total_tables']} / {meta['total_rows']:,}")
+        uk2.metric("Queries Analyzed", f"{meta['total_queries_analyzed']}")
+        uk3.metric("New Indexes Rec.", f"{meta['unique_new_indexes_recommended']}")
+        uk4.metric(
+            "Avg Latency After",
+            f"{meta['avg_after_ms']:.2f} ms",
+            delta=f"{meta['avg_improvement_percent']:.1f}% speedup",
+        )
+        uk5.metric("Storage Overhead", f"{meta['total_storage_overhead_mb']:.4f} MB")
+
+        st.markdown("#### Download Complete Report Files")
+        dl1, dl2, dl3, dl4 = st.columns(4)
+        safe_name = meta["database_name"].replace(" ", "_")
+        with dl1:
+            st.download_button(
+                "Complete Report (.json)",
+                data=rep["complete_json_str"],
+                file_name=f"{safe_name}_complete_index_report.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+        with dl2:
+            st.download_button(
+                "Executive Report (.md)",
+                data=rep["markdown_report"],
+                file_name=f"{safe_name}_index_report.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+        with dl3:
+            st.download_button(
+                "CREATE INDEX Script (.sql)",
+                data=rep["sql_script"],
+                file_name=f"{safe_name}_recommended_indexes.sql",
+                mime="text/sql",
+                use_container_width=True,
+            )
+        with dl4:
+            st.download_button(
+                "Benchmark Data (.json)",
+                data=rep["benchmark_json_str"],
+                file_name=f"{safe_name}_benchmark_results.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+
+        sub_t1, sub_t2, sub_t3 = st.tabs([
+            "Recommended Indexes & DDL",
+            "Benchmark Performance & EXPLAIN Plans",
+            "Inspected Schema & Workload",
+        ])
+
+        with sub_t1:
+            cands = bundle["deduplicated_index_candidates"]
+            if cands:
+                df_cands = pd.DataFrame([
+                    {
+                        "Table": c["table"],
+                        "Column(s)": ", ".join(c["columns"]),
+                        "Status": f"Already Indexed ({c['existing_index_name']})" if c["already_indexed"] else "New Recommended Index",
+                        "Rule Score": c["rule_score"],
+                        "ML Confidence (%)": c["ml_confidence"],
+                        "Recommended SQL": c["create_index_sql"],
+                    }
+                    for c in cands
+                ])
+                st.dataframe(df_cands, use_container_width=True)
+                st.markdown("**Ready-to-Run `CREATE INDEX` Script:**")
+                st.code(rep["sql_script"], language="sql")
+            else:
+                st.warning("No index candidates exceeded the rule/ML thresholds for this workload.")
+
+        with sub_t2:
+            b_rows = bundle["benchmark_results"]
+            if b_rows:
+                df_b = pd.DataFrame(b_rows)
+                df_b["label"] = df_b.apply(
+                    lambda r: f"Q{r['query_id']}: {r['table']} ({', '.join(r['columns']) if isinstance(r['columns'], list) else r['columns']})",
+                    axis=1,
+                )
+                fig_u = go.Figure()
+                fig_u.add_trace(go.Bar(x=df_b["label"], y=df_b["before_ms"], name="Before Index (ms)", marker_color="#EF5350"))
+                fig_u.add_trace(go.Bar(x=df_b["label"], y=df_b["after_ms"], name="After Index (ms)", marker_color="#26A69A"))
+                fig_u.update_layout(barmode="group", yaxis_title="Execution Time (ms)", height=380)
+                st.plotly_chart(fig_u, use_container_width=True)
+
+                show_cols = [
+                    c for c in [
+                        "query_id", "table", "index_name", "before_ms", "after_ms",
+                        "improvement_percent", "storage_overhead_mb", "plan_before", "plan_after"
+                    ] if c in df_b.columns
+                ]
+                st.dataframe(df_b[show_cols], use_container_width=True)
+            else:
+                st.info("No benchmark records generated.")
+
+        with sub_t3:
+            st.markdown("**Detected Tables & Existing Indexes:**")
+            schema_rows = [
+                {
+                    "Table": tbl,
+                    "Row Count": info["row_count"],
+                    "Columns": ", ".join(c["name"] for c in info["columns"]),
+                    "Existing Indexes": ", ".join(f"{v} ({k})" for k, v in info["existing_indexes"].items()) or "None",
+                }
+                for tbl, info in bundle["database_schema"].items()
+            ]
+            st.dataframe(pd.DataFrame(schema_rows), use_container_width=True)
+
+            st.markdown("**Analyzed SQL Queries:**")
+            st.dataframe(pd.DataFrame(bundle["analyzed_workload"]), use_container_width=True)
 
 else:
     cfg = get_db_config()
