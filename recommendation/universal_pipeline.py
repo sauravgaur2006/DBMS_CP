@@ -1072,15 +1072,106 @@ def build_complete_reports(
         "total_storage_overhead_mb": round(total_storage, 4),
     }
 
+    # Map benchmark metrics by (table, columns) for enriched recommendation file
+    bench_map: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}
+    for r in benchmark_results:
+        cols_t = tuple(c.lower() for c in r.get("columns", []))
+        bench_map[(r["table"], cols_t)] = r
+
+    # Build actionable "What You Need to Know" insights
+    key_insights: List[str] = []
+    sorted_gains = sorted(
+        beneficial_benchmarks,
+        key=lambda x: (-x.get("improvement_percent", 0.0), -(x.get("before_ms", 0.0) - x.get("after_ms", 0.0))),
+    )
+    if sorted_gains:
+        top = sorted_gains[0]
+        top_cols = ", ".join(top["columns"])
+        key_insights.append(
+            f"Top Impact Index: `{top['index_name']}` on `{top['table']}({top_cols})` reduced query latency from "
+            f"{top['before_ms']:.2f} ms to {top['after_ms']:.2f} ms ({top['improvement_percent']:.1f}% faster)."
+        )
+    else:
+        key_insights.append(
+            "No new index produced a measurable positive speedup on this dataset (tables may already be small or indexed)."
+        )
+
+    already_idx_cands = [c for c in analysis_out["benchmark_candidates"] if c["already_indexed"]]
+    if already_idx_cands:
+        covered_list = ", ".join(f"`{c['table']}({', '.join(c['columns'])})`" for c in already_idx_cands[:5])
+        key_insights.append(
+            f"Already Covered ({len(already_idx_cands)}): {covered_list} already have an index/PK — skip recreating them to avoid duplicate storage."
+        )
+
+    low_gain = [
+        r for r in benchmark_results
+        if not r.get("already_indexed") and r.get("improvement_percent", 0.0) <= 5.0
+    ]
+    if low_gain:
+        low_list = ", ".join(f"`{r['table']}({', '.join(r['columns'])})`" for r in low_gain[:5])
+        key_insights.append(
+            f"Low-Benefit Candidates ({len(low_gain)}): {low_list} showed <=5% speedup (small table or low column selectivity); consider skipping in production."
+        )
+
+    key_insights.append(
+        f"Storage vs. Speed Trade-Off: Applying the tested indexes averages {avg_imp:.1f}% faster reads "
+        f"at a total footprint of {total_storage:.4f} MB. Note that secondary indexes speed up SELECT/JOIN/ORDER BY queries "
+        f"while adding small overhead to INSERT/UPDATE/DELETE writes."
+    )
+    key_insights.append(
+        "Scoring Guide: Rule Score = Sum(frequency x clause_weight) where WHERE=1.0, JOIN=1.5, ORDER BY=0.5 (threshold > 20). "
+        "ML Confidence (%) is the Random Forest probability that indexing the column is beneficial."
+    )
+
+    recommendations_payload = []
+    for c in analysis_out["benchmark_candidates"]:
+        cols_t = tuple(col.lower() for col in c["columns"])
+        b = bench_map.get((c["table"], cols_t), {})
+        imp = b.get("improvement_percent")
+        if c["already_indexed"]:
+            action = f"Skip (already covered by {c['existing_index_name']})"
+        elif imp is not None and imp <= 0:
+            action = "Optional / Skip (no latency gain observed)"
+        else:
+            action = "Apply CREATE INDEX"
+
+        recommendations_payload.append({
+            "table": c["table"],
+            "columns": c["columns"],
+            "index_name": c["index_name"],
+            "create_index_sql": c["create_index_sql"],
+            "recommended_action": action,
+            "already_indexed": c["already_indexed"],
+            "existing_index_name": c["existing_index_name"],
+            "rule_score": c["rule_score"],
+            "ml_confidence": c["ml_confidence"],
+            "affected_query_ids": c["affected_query_ids"],
+            "representative_query": c["query"],
+            "before_ms": b.get("before_ms"),
+            "after_ms": b.get("after_ms"),
+            "improvement_percent": imp,
+            "storage_overhead_mb": b.get("storage_overhead_mb"),
+        })
+
+    analysis_payload = {
+        "metadata": overall_summary,
+        "key_insights": key_insights,
+        "warnings": warnings or [],
+        "database_schema": serializable_schema,
+        "workload_summary": analysis_out["workload_summary"],
+        "analyzed_workload": analysis_out["analyzed_queries"],
+    }
+
     complete_bundle = {
         "metadata": overall_summary,
+        "key_insights": key_insights,
         "warnings": warnings or [],
         "database_schema": serializable_schema,
         "workload_summary": analysis_out["workload_summary"],
         "analyzed_workload": analysis_out["analyzed_queries"],
         "rule_based_recommendations": analysis_out["rule_recommendations"],
         "ml_recommendations": analysis_out["ml_recommendations"],
-        "deduplicated_index_candidates": analysis_out["benchmark_candidates"],
+        "deduplicated_index_candidates": recommendations_payload,
         "benchmark_results": benchmark_results,
         "recommended_create_index_script": sql_script,
     }
@@ -1129,9 +1220,20 @@ def build_complete_reports(
             f"{r.get('storage_overhead_mb', 0):.4f} |"
         )
 
+    md.extend([
+        "",
+        "## 4. What You Need to Know (Key Takeaways & DBA Guidance)",
+        "",
+    ])
+    for ins in key_insights:
+        md.append(f"- {ins}")
+
     return {
         "overall_summary": overall_summary,
+        "key_insights": key_insights,
         "complete_bundle": complete_bundle,
+        "recommendations_json_str": json.dumps(recommendations_payload, indent=2),
+        "analysis_json_str": json.dumps(analysis_payload, indent=2),
         "complete_json_str": json.dumps(complete_bundle, indent=2),
         "benchmark_json_str": json.dumps(benchmark_results, indent=2),
         "markdown_report": "\n".join(md),

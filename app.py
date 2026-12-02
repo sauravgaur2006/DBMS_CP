@@ -1204,39 +1204,61 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
         )
         uk5.metric("Storage Overhead", f"{meta['total_storage_overhead_mb']:.4f} MB")
 
-        st.markdown("#### Download Complete Report Files")
-        dl1, dl2, dl3, dl4 = st.columns(4)
+        st.markdown("#### What You Need to Know (Key Insights)")
+        for ins in rep.get("key_insights", []):
+            st.markdown(f"- {ins}")
+
+        st.markdown("#### Download Analysis, Recommendation & Benchmark Files")
         safe_name = meta["database_name"].replace(" ", "_")
+        dl1, dl2, dl3 = st.columns(3)
         with dl1:
             st.download_button(
-                "Complete Report (.json)",
-                data=rep["complete_json_str"],
-                file_name=f"{safe_name}_complete_index_report.json",
+                "Index Recommendations (.json)",
+                data=rep["recommendations_json_str"],
+                file_name=f"{safe_name}_index_recommendations.json",
                 mime="application/json",
                 use_container_width=True,
             )
         with dl2:
             st.download_button(
-                "Executive Report (.md)",
+                "Workload & Schema Analysis (.json)",
+                data=rep["analysis_json_str"],
+                file_name=f"{safe_name}_workload_analysis.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+        with dl3:
+            st.download_button(
+                "Benchmark Results (.json)",
+                data=rep["benchmark_json_str"],
+                file_name=f"{safe_name}_benchmark_results.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+
+        dl4, dl5, dl6 = st.columns(3)
+        with dl4:
+            st.download_button(
+                "Complete Report Bundle (.json)",
+                data=rep["complete_json_str"],
+                file_name=f"{safe_name}_complete_index_report.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+        with dl5:
+            st.download_button(
+                "Executive Report & Insights (.md)",
                 data=rep["markdown_report"],
                 file_name=f"{safe_name}_index_report.md",
                 mime="text/markdown",
                 use_container_width=True,
             )
-        with dl3:
+        with dl6:
             st.download_button(
                 "CREATE INDEX Script (.sql)",
                 data=rep["sql_script"],
                 file_name=f"{safe_name}_recommended_indexes.sql",
                 mime="text/sql",
-                use_container_width=True,
-            )
-        with dl4:
-            st.download_button(
-                "Benchmark Data (.json)",
-                data=rep["benchmark_json_str"],
-                file_name=f"{safe_name}_benchmark_results.json",
-                mime="application/json",
                 use_container_width=True,
             )
 
@@ -1253,9 +1275,10 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
                     {
                         "Table": c["table"],
                         "Column(s)": ", ".join(c["columns"]),
-                        "Status": f"Already Indexed ({c['existing_index_name']})" if c["already_indexed"] else "New Recommended Index",
+                        "Action": c.get("recommended_action", "Apply CREATE INDEX"),
                         "Rule Score": c["rule_score"],
                         "ML Confidence (%)": c["ml_confidence"],
+                        "Speedup (%)": c.get("improvement_percent"),
                         "Recommended SQL": c["create_index_sql"],
                     }
                     for c in cands

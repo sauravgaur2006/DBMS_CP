@@ -107,6 +107,10 @@ class TestUniversalPipeline(unittest.TestCase):
             self.assertEqual(parsed_bundle["metadata"]["database_name"], "test_billing")
             self.assertIn("CREATE INDEX", reports["sql_script"])
             self.assertIn("# Automatic Index Recommendation & Benchmark Report", reports["markdown_report"])
+            self.assertIn("What You Need to Know", reports["markdown_report"])
+            self.assertGreater(len(reports["key_insights"]), 0)
+            self.assertGreater(len(json.loads(reports["recommendations_json_str"])), 0)
+            self.assertIn("workload_summary", json.loads(reports["analysis_json_str"]))
             self.assertEqual(len(json.loads(reports["benchmark_json_str"])), len(bench_results))
         finally:
             if os.path.exists(db_path):
