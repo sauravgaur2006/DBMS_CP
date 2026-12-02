@@ -424,11 +424,30 @@ if st.sidebar.button("Refresh Data", use_container_width=True):
 st.sidebar.markdown("---")
 st.sidebar.subheader("Live Database Execution")
 
+rec_engine_mode = st.sidebar.radio(
+    "Recommendation Engine:",
+    [
+        "ML-Based (Random Forest)",
+        "Rule-Based (Heuristic)",
+    ],
+    index=0,
+    help="Choose whether to benchmark Random Forest ML recommendations (ml_recommendations.json) or Rule-Based heuristic recommendations (recommendations.json)."
+)
+
+active_rec_file = base_dir / "data" / (
+    "ml_recommendations.json" if "ML-Based" in rec_engine_mode else "recommendations.json"
+)
+try:
+    with open(active_rec_file, "r", encoding="utf-8") as _rf:
+        _rec_count = len(json.load(_rf))
+except Exception:
+    _rec_count = 34 if "ML-Based" in rec_engine_mode else 49
+
 bench_mode = st.sidebar.radio(
     "Benchmark Mode:",
     [
         "Quick Demo (5 Key Queries, ~5s)",
-        "Full Workload (All 49 Queries, ~45s)"
+        f"Full Workload (All {_rec_count} Queries)"
     ],
     index=0,
     help="Quick Demo tests 5 representative queries across Student, Course, Enrollment, and Attendance in ~5s with real-time feedback."
@@ -448,8 +467,7 @@ if st.sidebar.button("Run Live Benchmark", use_container_width=True):
         cfg["warmup_runs"] = 1
         cfg["benchmark_runs"] = 1
 
-        rec_file = base_dir / "data" / "recommendations.json"
-        recs = load_json_file(rec_file)
+        recs = load_json_file(active_rec_file)
 
         if "Quick" in bench_mode:
             seen_tables = set()
@@ -507,21 +525,25 @@ if st.sidebar.button("Run Live Benchmark", use_container_width=True):
                 prog_status.warning(f"Live DB note: {e_live}. Using simulation fallback.")
                 new_results = run_benchmark_simulated(target_recs)
 
-        # Merge newly tested results into benchmark_results.json
-        if default_results_path.exists():
+        # Merge newly tested results into benchmark_results.json (or replace on Full Workload)
+        if "Quick" not in bench_mode:
+            final_results = new_results
+        elif default_results_path.exists():
             existing_results = load_json_file(default_results_path)
-            new_map = {r["query_id"]: r for r in new_results}
+            def _rkey(rec_item):
+                return (rec_item.get("query_id"), rec_item.get("table"), tuple(rec_item.get("columns", [])))
+            new_map = {_rkey(r): r for r in new_results}
             merged = []
             matched = set()
             for r in existing_results:
-                qid = r.get("query_id")
-                if qid in new_map and qid not in matched:
-                    merged.append(new_map[qid])
-                    matched.add(qid)
+                rk = _rkey(r)
+                if rk in new_map and rk not in matched:
+                    merged.append(new_map[rk])
+                    matched.add(rk)
                 else:
                     merged.append(r)
-            for qid, nr in new_map.items():
-                if qid not in matched:
+            for rk, nr in new_map.items():
+                if rk not in matched:
                     merged.append(nr)
             final_results = merged
         else:
@@ -963,6 +985,17 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
         with bc3:
             univ_max_cand = st.number_input("Max indexes", min_value=1, max_value=100, value=20)
 
+        univ_strategy = st.radio(
+            "Benchmark Recommendation Strategy:",
+            [
+                "ML-Based (Random Forest > 60%)",
+                "Combined (ML + Rule-Based)",
+                "Rule-Based (Heuristic Score > 20)",
+            ],
+            index=0,
+            horizontal=True,
+        )
+
     if st.button("Analyze Database, Recommend Indexes & Run Benchmarks", type="primary", use_container_width=True):
         prog_bar = st.progress(0.0)
         status_box = st.empty()
@@ -1110,7 +1143,22 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
 
             model_path = str(base_dir / "models" / "rf_model.pkl")
             analysis_out = analyze_and_recommend(workload_rows, schema, model_path=model_path)
-            target_candidates = analysis_out["benchmark_candidates"][: int(univ_max_cand)]
+            all_cands = analysis_out["benchmark_candidates"]
+            if "ML-Based" in univ_strategy:
+                ml_cands = [c for c in all_cands if c.get("ml_confidence", 0.0) > 60.0]
+                if ml_cands:
+                    target_candidates = ml_cands[: int(univ_max_cand)]
+                else:
+                    target_candidates = all_cands[: int(univ_max_cand)]
+                    if all_cands:
+                        warnings_list.append(
+                            "No candidate exceeded the 60% ML confidence threshold on this workload; falling back to top rule-based candidates."
+                        )
+            elif "Rule-Based" in univ_strategy:
+                rule_cands = [c for c in all_cands if c.get("rule_score", 0.0) > 20.0]
+                target_candidates = rule_cands[: int(univ_max_cand)]
+            else:
+                target_candidates = all_cands[: int(univ_max_cand)]
 
             # ------------------------------------------------------------------
             # Step 4: Empirical Before/After Benchmarking

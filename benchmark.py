@@ -429,7 +429,7 @@ def run_benchmark_simulated(recommendations: list) -> list:
 def main():
     base_dir = Path(__file__).resolve().parent
     default_config_path = base_dir / "db_config.json"
-    default_rec_path = base_dir / "data" / "recommendations.json"
+    default_rec_path = base_dir / "data" / "ml_recommendations.json"
     default_out_path = base_dir / "data" / "benchmark_results.json"
 
     parser = argparse.ArgumentParser(
@@ -445,7 +445,7 @@ def main():
         "--recommendations", 
         type=Path, 
         default=default_rec_path, 
-        help="Path to recommendations.json from Person 3."
+        help="Path to ml_recommendations.json (or recommendations.json) from Person 3."
     )
     parser.add_argument(
         "--output", 
