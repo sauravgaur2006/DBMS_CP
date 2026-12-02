@@ -300,11 +300,11 @@ st.markdown("""
         font-size: 13px;
     }
 
-    /* Hide default Streamlit footer & branding */
+    /* Hide default Streamlit footer & branding (keep sidebar expand button visible) */
     #MainMenu {visibility: hidden; display: none !important;}
     footer {visibility: hidden; display: none !important;}
     .stDeployButton {display: none !important;}
-    [data-testid="stToolbar"] {visibility: hidden; display: none !important;}
+    [data-testid="stToolbarActions"] {visibility: hidden; display: none !important;}
     [data-testid="stDecoration"] {visibility: hidden; display: none !important;}
     div[class*="viewerBadge"] {display: none !important;}
     [data-testid="manage-app-button"] {display: none !important;}
