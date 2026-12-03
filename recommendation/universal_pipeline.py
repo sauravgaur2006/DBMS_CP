@@ -278,7 +278,7 @@ def load_sql_file_into_sqlite(
             sql_q = raw_body.strip()
             if not sql_q.endswith(";"):
                 sql_q += ";"
-            extracted_queries.append({"query_id": qid, "query": sql_q, "frequency": 60})
+            extracted_queries.append({"query_id": qid, "query": sql_q, "frequency": 90})
             qid += 1
             continue
 
@@ -677,6 +677,69 @@ def _find_table_for_column(
     return primary_table
 
 
+def _find_tables_for_rec(
+    rec: Dict[str, Any], schema: Dict[str, Dict[str, Any]]
+) -> List[str]:
+    """
+    Resolve all target tables in a query that own the recommended column(s).
+    For multi-table JOINs (e.g., Customers c JOIN Orders o ON c.customer_id = o.customer_id),
+    returns every participating table that owns the column so unindexed foreign keys
+    (like Orders.customer_id) are never shadowed by an already-indexed primary key.
+    """
+    cols = rec.get("columns", [])
+    if not cols:
+        return [rec.get("table", "UNKNOWN")]
+
+    col_l = cols[0].lower()
+    primary_table = _resolve_canonical_table(rec.get("table", "UNKNOWN"), schema)
+    sql = rec.get("query", "")
+
+    query_tables: List[str] = []
+    alias_to_table: Dict[str, str] = {}
+    qualified_owners: List[str] = []
+
+    if sql:
+        tree = None
+        for dialect in ("mysql", "sqlite"):
+            try:
+                tree = sqlglot.parse_one(sql, read=dialect)
+                break
+            except Exception:
+                continue
+        if tree is not None:
+            for tbl_node in tree.find_all(exp.Table):
+                if tbl_node.name:
+                    canon = _resolve_canonical_table(tbl_node.name, schema)
+                    if canon in schema and canon not in query_tables:
+                        query_tables.append(canon)
+                    alias_name = tbl_node.alias_or_name
+                    if alias_name and canon in schema:
+                        alias_to_table[alias_name.lower()] = canon
+
+            for col_node in tree.find_all(exp.Column):
+                if col_node.name and col_node.name.lower() == col_l and col_node.table:
+                    owner = alias_to_table.get(col_node.table.lower()) or _resolve_canonical_table(
+                        col_node.table, schema
+                    )
+                    if owner in schema and owner not in qualified_owners:
+                        tbl_cols = {c["name"].lower() for c in schema[owner]["columns"]}
+                        if col_l in tbl_cols:
+                            qualified_owners.append(owner)
+
+    if qualified_owners:
+        return qualified_owners
+
+    # Unqualified column: check all tables in the query that have this column
+    owners_in_query = [
+        t for t in query_tables
+        if col_l in {c["name"].lower() for c in schema[t]["columns"]}
+    ]
+    if owners_in_query:
+        return owners_in_query
+
+    return [_find_table_for_column(primary_table, cols[0], schema)]
+
+
 def analyze_and_recommend(
     workload_rows: List[Dict[str, Any]],
     schema: Dict[str, Dict[str, Any]],
@@ -727,25 +790,28 @@ def analyze_and_recommend(
         for r in rule_recs
     }
 
-    def annotate_rec(rec: Dict[str, Any]) -> Dict[str, Any]:
+    def annotate_rec(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
         cols = rec["columns"]
-        tbl = _find_table_for_column(rec["table"], cols[0], schema) if cols else rec["table"]
-        idx_name = generate_index_name(tbl, cols)
-        cols_tuple = tuple(c.lower() for c in cols)
-        existing = schema.get(tbl, {}).get("existing_indexes", {})
-        existing_name = existing.get(cols_tuple)
-        col_sql = ", ".join(f"`{c}`" for c in cols)
-        return {
-            **rec,
-            "table": tbl,
-            "index_name": idx_name,
-            "create_index_sql": f"CREATE INDEX `{idx_name}` ON `{tbl}` ({col_sql});",
-            "already_indexed": existing_name is not None,
-            "existing_index_name": existing_name,
-        }
+        target_tables = _find_tables_for_rec(rec, schema)
+        out_list: List[Dict[str, Any]] = []
+        for tbl in target_tables:
+            idx_name = generate_index_name(tbl, cols)
+            cols_tuple = tuple(c.lower() for c in cols)
+            existing = schema.get(tbl, {}).get("existing_indexes", {})
+            existing_name = existing.get(cols_tuple)
+            col_sql = ", ".join(f"`{c}`" for c in cols)
+            out_list.append({
+                **rec,
+                "table": tbl,
+                "index_name": idx_name,
+                "create_index_sql": f"CREATE INDEX `{idx_name}` ON `{tbl}` ({col_sql});",
+                "already_indexed": existing_name is not None,
+                "existing_index_name": existing_name,
+            })
+        return out_list
 
-    annotated_rules = [annotate_rec(r) for r in rule_recs]
-    annotated_ml = [annotate_rec(r) for r in ml_recs]
+    annotated_rules = [item for r in rule_recs for item in annotate_rec(r)]
+    annotated_ml = [item for r in ml_recs for item in annotate_rec(r)]
 
     # Build deduplicated benchmark candidates (prefer ML+rule overlap, keep best query)
     combined_map: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}

@@ -1144,21 +1144,23 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
             model_path = str(base_dir / "models" / "rf_model.pkl")
             analysis_out = analyze_and_recommend(workload_rows, schema, model_path=model_path)
             all_cands = analysis_out["benchmark_candidates"]
+            new_only = [c for c in all_cands if not c.get("already_indexed")]
+            pool_cands = new_only if new_only else all_cands
             if "ML-Based" in univ_strategy:
-                ml_cands = [c for c in all_cands if c.get("ml_confidence", 0.0) > 60.0]
+                ml_cands = [c for c in pool_cands if c.get("ml_confidence", 0.0) > 60.0]
                 if ml_cands:
                     target_candidates = ml_cands[: int(univ_max_cand)]
                 else:
-                    target_candidates = all_cands[: int(univ_max_cand)]
-                    if all_cands:
+                    target_candidates = pool_cands[: int(univ_max_cand)]
+                    if pool_cands:
                         warnings_list.append(
-                            "No candidate exceeded the 60% ML confidence threshold on this workload; falling back to top rule-based candidates."
+                            "No new candidate exceeded the 60% ML confidence threshold on this workload; falling back to top rule-based candidates."
                         )
             elif "Rule-Based" in univ_strategy:
-                rule_cands = [c for c in all_cands if c.get("rule_score", 0.0) > 20.0]
+                rule_cands = [c for c in pool_cands if c.get("rule_score", 0.0) > 20.0]
                 target_candidates = rule_cands[: int(univ_max_cand)]
             else:
-                target_candidates = all_cands[: int(univ_max_cand)]
+                target_candidates = pool_cands[: int(univ_max_cand)]
 
             # ------------------------------------------------------------------
             # Step 4: Empirical Before/After Benchmarking
