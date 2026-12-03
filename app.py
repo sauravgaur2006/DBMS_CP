@@ -424,33 +424,21 @@ if st.sidebar.button("Refresh Data", use_container_width=True):
 st.sidebar.markdown("---")
 st.sidebar.subheader("Live Database Execution")
 
-rec_engine_mode = st.sidebar.radio(
-    "Recommendation Engine:",
-    [
-        "ML-Based (Random Forest)",
-        "Rule-Based (Heuristic)",
-    ],
-    index=0,
-    help="Choose whether to benchmark Random Forest ML recommendations (ml_recommendations.json) or Rule-Based heuristic recommendations (recommendations.json)."
-)
-
-active_rec_file = base_dir / "data" / (
-    "ml_recommendations.json" if "ML-Based" in rec_engine_mode else "recommendations.json"
-)
+active_rec_file = base_dir / "data" / "ml_recommendations.json"
 try:
     with open(active_rec_file, "r", encoding="utf-8") as _rf:
         _rec_count = len(json.load(_rf))
 except Exception:
-    _rec_count = 34 if "ML-Based" in rec_engine_mode else 49
+    _rec_count = 34
 
 bench_mode = st.sidebar.radio(
     "Benchmark Mode:",
     [
         "Quick Demo (5 Key Queries, ~5s)",
-        f"Full Workload (All {_rec_count} Queries)"
+        f"Full ML Workload (All {_rec_count} Queries)"
     ],
     index=0,
-    help="Quick Demo tests 5 representative queries across Student, Course, Enrollment, and Attendance in ~5s with real-time feedback."
+    help="Quick Demo tests 5 representative ML-recommended queries across Student, Course, Enrollment, and Attendance in ~5s with real-time feedback."
 )
 
 if st.sidebar.button("Run Live Benchmark", use_container_width=True):
@@ -985,17 +973,6 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
         with bc3:
             univ_max_cand = st.number_input("Max indexes", min_value=1, max_value=100, value=20)
 
-        univ_strategy = st.radio(
-            "Benchmark Recommendation Strategy:",
-            [
-                "ML-Based (Random Forest > 60%)",
-                "Combined (ML + Rule-Based)",
-                "Rule-Based (Heuristic Score > 20)",
-            ],
-            index=0,
-            horizontal=True,
-        )
-
     if st.button("Analyze Database, Recommend Indexes & Run Benchmarks", type="primary", use_container_width=True):
         prog_bar = st.progress(0.0)
         status_box = st.empty()
@@ -1146,21 +1123,15 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
             all_cands = analysis_out["benchmark_candidates"]
             new_only = [c for c in all_cands if not c.get("already_indexed")]
             pool_cands = new_only if new_only else all_cands
-            if "ML-Based" in univ_strategy:
-                ml_cands = [c for c in pool_cands if c.get("ml_confidence", 0.0) > 60.0]
-                if ml_cands:
-                    target_candidates = ml_cands[: int(univ_max_cand)]
-                else:
-                    target_candidates = pool_cands[: int(univ_max_cand)]
-                    if pool_cands:
-                        warnings_list.append(
-                            "No new candidate exceeded the 60% ML confidence threshold on this workload; falling back to top rule-based candidates."
-                        )
-            elif "Rule-Based" in univ_strategy:
-                rule_cands = [c for c in pool_cands if c.get("rule_score", 0.0) > 20.0]
-                target_candidates = rule_cands[: int(univ_max_cand)]
+            ml_cands = [c for c in pool_cands if c.get("ml_confidence", 0.0) > 60.0]
+            if ml_cands:
+                target_candidates = ml_cands[: int(univ_max_cand)]
             else:
                 target_candidates = pool_cands[: int(univ_max_cand)]
+                if pool_cands:
+                    warnings_list.append(
+                        "No new candidate exceeded the 60% ML confidence threshold on this workload; falling back to top ML-scored candidates."
+                    )
 
             # ------------------------------------------------------------------
             # Step 4: Empirical Before/After Benchmarking
