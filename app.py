@@ -808,7 +808,8 @@ if nav_mode == "Benchmark Performance Analytics":
             "Speedup (%)": "{:.2f}%",
             "Overhead (MB)": "{:.4f}"
         }),
-        use_container_width=True
+        use_container_width=True,
+        hide_index=True
     )
 
     # Expandable Query SQL Viewer
@@ -1294,7 +1295,7 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
                     }
                     for c in cands
                 ])
-                st.dataframe(df_cands, use_container_width=True)
+                st.dataframe(df_cands, use_container_width=True, hide_index=True)
                 st.markdown("**Ready-to-Run `CREATE INDEX` Script:**")
                 st.code(rep["sql_script"], language="sql")
             else:
@@ -1320,7 +1321,7 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
                         "improvement_percent", "storage_overhead_mb", "plan_before", "plan_after"
                     ] if c in df_b.columns
                 ]
-                st.dataframe(df_b[show_cols], use_container_width=True)
+                st.dataframe(df_b[show_cols], use_container_width=True, hide_index=True)
             else:
                 st.info("No benchmark records generated.")
 
@@ -1335,10 +1336,10 @@ SELECT * FROM Orders ORDER BY amount DESC LIMIT 50;
                 }
                 for tbl, info in bundle["database_schema"].items()
             ]
-            st.dataframe(pd.DataFrame(schema_rows), use_container_width=True)
+            st.dataframe(pd.DataFrame(schema_rows), use_container_width=True, hide_index=True)
 
             st.markdown("**Analyzed SQL Queries:**")
-            st.dataframe(pd.DataFrame(bundle["analyzed_workload"]), use_container_width=True)
+            st.dataframe(pd.DataFrame(bundle["analyzed_workload"]), use_container_width=True, hide_index=True)
 
 else:
     cfg = get_db_config()
